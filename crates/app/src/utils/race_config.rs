@@ -4,6 +4,8 @@
 //! `crates/app/tests/race_config_test.rs`. The PHRF B factor is the authority on the wind: the ORC bands
 //! always follow it, and choosing a band sets the B factor.
 
+use crate::utils::date_util::{instant_on, local_date_time};
+use jiff::civil::{Date, Time};
 use jiff::{SignedDuration, Timestamp};
 use regatta_common::{
     ClassSchedule, Orc3Band, Orc5Band, OrcScoringOption, RaceSchedule, CORRECTION_FACTOR_DEFAULT,
@@ -63,6 +65,45 @@ pub fn time_limit(class_schedule: &ClassSchedule) -> Option<SignedDuration> {
 pub fn time_limit_text(limit: SignedDuration) -> String {
     let minutes = limit.as_secs() / 60;
     format!("{}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// Returns the start and end of a class that starts at `start` on the race's `date` and has `limit` to finish.
+///
+/// `start` is a Pacific time of day. The end is the start plus the limit, so a limit that runs past midnight ends
+/// on the next day. `None` when the limit is not positive.
+pub fn class_times(
+    date: Date,
+    start: Time,
+    limit: SignedDuration,
+) -> Option<(Timestamp, Timestamp)> {
+    if limit <= SignedDuration::ZERO {
+        return None;
+    }
+    let start = instant_on(date, start);
+    let end = start.checked_add(limit).ok()?;
+    Some((start, end))
+}
+
+/// Returns the Pacific date of the race: the date of its earliest class start, or `None` when no class has one.
+pub fn race_date(schedule: &RaceSchedule) -> Option<Date> {
+    let start = schedule
+        .schedule
+        .iter()
+        .filter_map(ClassSchedule::race_start)
+        .min()?;
+    Some(local_date_time(start).date())
+}
+
+/// Returns the time limit of the race: that of its earliest-starting class that has one, or `None` when none has.
+///
+/// The race editor holds one time limit for every class, so a race whose classes differ is shown with this one.
+pub fn race_time_limit(schedule: &RaceSchedule) -> Option<SignedDuration> {
+    schedule
+        .schedule
+        .iter()
+        .filter(|cs| time_limit(cs).is_some())
+        .min_by_key(|cs| cs.start_date)
+        .and_then(time_limit)
 }
 
 /// Moves one class's start, keeping its time limit fixed by moving the end with it.

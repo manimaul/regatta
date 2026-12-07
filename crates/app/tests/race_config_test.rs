@@ -3,9 +3,12 @@
 //! R4a (`docs/explore_implemented/orc_series_standings.md`): the ORC wind bands follow the PHRF B factor.
 #![cfg(not(target_arch = "wasm32"))]
 
+use jiff::civil::{date, time};
+use jiff::SignedDuration;
 use jiff::Timestamp;
 use regatta_app::utils::race_config::{
-    time_limit, time_limit_text, with_class_start, with_orc_option, with_phrf_b_factor,
+    class_times, race_date, race_time_limit, time_limit, time_limit_text, with_class_start,
+    with_orc_option, with_phrf_b_factor,
 };
 use regatta_common::{
     ClassSchedule, Orc3Band, Orc5Band, OrcScoringOption, Race, RaceClass, RaceSchedule,
@@ -145,4 +148,55 @@ fn class_start_keeps_the_time_limit() {
 fn time_limit_text_pads_minutes() {
     assert_eq!(time_limit_text(jiff::SignedDuration::from_mins(95)), "1:35");
     assert!(time_limit(&schedule().schedule[0]).is_none());
+}
+
+#[test]
+fn class_times_are_pacific_and_end_one_limit_after_the_start() {
+    // 18:05 PDT is 01:05 UTC the next day
+    let (start, end) = class_times(
+        date(2026, 6, 17),
+        time(18, 5, 0, 0),
+        SignedDuration::from_mins(150),
+    )
+    .unwrap();
+    assert_eq!(start, ts("2026-06-18T01:05:00Z"));
+    assert_eq!(end, ts("2026-06-18T03:35:00Z"));
+}
+
+#[test]
+fn class_times_run_past_midnight() {
+    let (start, end) = class_times(
+        date(2026, 6, 17),
+        time(19, 0, 0, 0),
+        SignedDuration::from_hours(30),
+    )
+    .unwrap();
+    assert_eq!(start, ts("2026-06-18T02:00:00Z"));
+    assert_eq!(end, ts("2026-06-19T08:00:00Z"));
+}
+
+#[test]
+fn class_times_need_a_positive_limit() {
+    assert!(class_times(date(2026, 6, 17), time(18, 0, 0, 0), SignedDuration::ZERO).is_none());
+}
+
+#[test]
+fn race_date_is_the_pacific_date_of_the_earliest_start() {
+    let mut s = schedule();
+    // 18:00 and 18:05 PDT on June 17, which is June 18 in UTC
+    s.schedule[0].start_date = ts("2026-06-18T01:05:00Z");
+    s.schedule[1].start_date = ts("2026-06-18T01:00:00Z");
+    assert_eq!(race_date(&s), Some(date(2026, 6, 17)));
+    assert_eq!(race_date(&RaceSchedule::default()), None);
+}
+
+#[test]
+fn race_time_limit_is_the_earliest_class_with_one() {
+    let mut s = schedule();
+    assert_eq!(race_time_limit(&s), None);
+    // both classes end together, so the later start has the shorter limit
+    s.schedule[1].end_date = ts("2026-06-17T19:00:00Z");
+    assert_eq!(race_time_limit(&s), Some(SignedDuration::from_mins(115)));
+    s.schedule[0].end_date = ts("2026-06-17T19:00:00Z");
+    assert_eq!(race_time_limit(&s), Some(SignedDuration::from_hours(2)));
 }

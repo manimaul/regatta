@@ -1,13 +1,13 @@
-//! Form fields: text, number, checkbox and time inputs, and the form that wraps them.
+//! Form fields: text, number, checkbox, date, time and duration inputs, and the form that wraps them.
 //!
-//! [`RgTime`] and [`RgCheck`] render block elements, so they must never sit inside `<p>`.
+//! [`RgTime`], [`RgDate`], [`RgDuration`] and [`RgCheck`] render block elements, so they must never sit inside `<p>`.
 
 use crate::app_style;
 use crate::cb::Cb;
 use crate::components::rg_button::RgButtonStyle;
 use crate::utils::date_util::{double_digit, input_str, instant, local_date_time};
-use jiff::civil::DateTime;
-use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
+use jiff::{SignedDuration, Timestamp};
 use leptos::either::Either;
 use leptos::prelude::*;
 
@@ -271,7 +271,75 @@ pub fn RgTime(
     }
 }
 
-/// One number field of [`RgTime`], limited to `0..=max`.
+/// A labelled date field in a compact input group.
+///
+/// `listener` gets each complete date typed or picked. Renders a block element: never inside `<p>`.
+#[component]
+pub fn RgDate(
+    #[prop(into)] label: String,
+    #[prop(into)] date: Signal<Date>,
+    #[prop(into)] listener: Cb<Date>,
+) -> impl IntoView {
+    let value = Signal::derive(move || date.get().to_string());
+    let on_edit = move |typed: String| {
+        let parsed: Option<Date> = typed.parse().ok();
+        parsed.map(|d| listener.run(d)).is_some()
+    };
+    view! {
+        <div style="max-width: 400px;" class="rg-input-group rg-input-group-sm">
+            <span class="rg-input-addon">{label}</span>
+            <DateField value=value on_edit=on_edit/>
+        </div>
+    }
+}
+
+/// The most hours [`RgDuration`] takes.
+pub const DURATION_MAX_HOURS: i32 = 99;
+
+/// Replaces the whole hours of `duration` with the text of an hour field, keeping the minutes.
+///
+/// `None` if the text is not a whole number in `0..=DURATION_MAX_HOURS`.
+pub fn with_duration_hours(duration: SignedDuration, value: &str) -> Option<SignedDuration> {
+    let hours: i64 = value.parse().ok()?;
+    (0..=i64::from(DURATION_MAX_HOURS))
+        .contains(&hours)
+        .then(|| SignedDuration::from_mins(hours * 60 + duration.as_mins() % 60))
+}
+
+/// Replaces the minutes past the hour of `duration` with the text of a minute field, keeping the whole hours.
+///
+/// `None` if the text is not a whole number in `0..=59`.
+pub fn with_duration_minutes(duration: SignedDuration, value: &str) -> Option<SignedDuration> {
+    let minutes: i64 = value.parse().ok()?;
+    (0..=59)
+        .contains(&minutes)
+        .then(|| SignedDuration::from_mins(duration.as_hours() * 60 + minutes))
+}
+
+/// Hour and minute number fields for a length of time, such as a race's time limit, in a compact input group.
+///
+/// Every valid edit reports the new duration to `listener`; seconds are not shown and an edit drops them. Renders a
+/// block element: never inside `<p>`.
+#[component]
+pub fn RgDuration(
+    #[prop(into)] label: String,
+    #[prop(into)] duration: Signal<SignedDuration>,
+    #[prop(into)] listener: Cb<SignedDuration>,
+) -> impl IntoView {
+    let report = move |value: Option<SignedDuration>| value.map(|v| listener.run(v)).is_some();
+    let hours = Signal::derive(move || format!("{:02}", duration.get().as_hours()));
+    let minutes = Signal::derive(move || format!("{:02}", duration.get().as_mins() % 60));
+    view! {
+        <div style="max-width: 400px;" class="rg-input-group rg-input-group-sm">
+            <span class="rg-input-addon">{label}</span>
+            <TimeField value=hours max=DURATION_MAX_HOURS on_edit=move |v: String| report(with_duration_hours(duration.get_untracked(), &v))/>
+            <span class="rg-input-addon">":"</span>
+            <TimeField value=minutes max=59 on_edit=move |v: String| report(with_duration_minutes(duration.get_untracked(), &v))/>
+        </div>
+    }
+}
+
+/// One number field of [`RgTime`] or [`RgDuration`], limited to `0..=max`.
 ///
 /// `on_edit` reports whether the typed value was taken; a value out of range is replaced by the current one at once,
 /// and an empty or partial field is restored when it loses focus.
@@ -307,7 +375,7 @@ fn TimeField(
     }
 }
 
-/// The date field of [`RgTime`].
+/// The date field of [`RgTime`] and [`RgDate`].
 ///
 /// The browser keeps the day, month and year typed so far in the field itself, so the value is written back only when
 /// it differs from what the field holds (writing it resets that typing). A year under 1000 is a year still being typed

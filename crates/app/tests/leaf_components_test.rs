@@ -181,6 +181,57 @@ fn time_uses_compact_input_group() {
 }
 
 #[test]
+fn date_is_one_labelled_date_field() {
+    let html = render(|| {
+        view! { <RgDate label="Date" date=jiff::civil::date(2026, 6, 17) listener=|_: jiff::civil::Date| {}/> }
+    });
+    let group = element_html(&html, "div", "rg-input-group").unwrap();
+    let inputs = tags_with_class(group, "rg-input");
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(attr(inputs[0], "type"), Some("date"));
+    assert_eq!(attr(inputs[0], "value"), Some("2026-06-17"));
+    assert_eq!(text(group), "Date");
+}
+
+#[test]
+fn duration_shows_hours_and_minutes() {
+    let html = render(|| {
+        view! { <RgDuration label="Time limit" duration=jiff::SignedDuration::from_mins(95) listener=|_: jiff::SignedDuration| {}/> }
+    });
+    let group = element_html(&html, "div", "rg-input-group").unwrap();
+    let values: Vec<_> = tags_with_class(group, "rg-input")
+        .into_iter()
+        .map(|t| attr(t, "value"))
+        .collect();
+    assert_eq!(values, vec![Some("01"), Some("35")]);
+    assert_eq!(text(group), "Time limit:");
+}
+
+#[test]
+fn duration_fields_edit_hours_and_minutes_apart() {
+    let limit = jiff::SignedDuration::from_mins(95);
+    assert_eq!(
+        with_duration_hours(limit, "4"),
+        Some(jiff::SignedDuration::from_mins(4 * 60 + 35))
+    );
+    assert_eq!(
+        with_duration_minutes(limit, "00"),
+        Some(jiff::SignedDuration::from_hours(1))
+    );
+    assert_eq!(
+        with_duration_hours(limit, "30"),
+        Some(jiff::SignedDuration::from_mins(30 * 60 + 35)),
+        "a limit may be longer than a day"
+    );
+    for bad in ["", "-1", "100", "1.5", "x"] {
+        assert_eq!(with_duration_hours(limit, bad), None, "{bad:?}");
+    }
+    for bad in ["", "-1", "60", "x"] {
+        assert_eq!(with_duration_minutes(limit, bad), None, "{bad:?}");
+    }
+}
+
+#[test]
 fn spinner_is_an_inline_svg() {
     let html = render(|| view! { <RgSpinner/> });
     let svg = tags(&html)

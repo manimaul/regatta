@@ -3,7 +3,7 @@
 //! The server and the browser both render in Pacific time, not the viewer's zone, so the server's HTML and the
 //! hydrated page agree; both builds bundle jiff's tz database for that (see `crates/app/Cargo.toml`).
 
-use jiff::civil::DateTime;
+use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
@@ -53,6 +53,13 @@ pub fn instant(dt: &DateTime) -> Timestamp {
         .to_timestamp(*dt)
         .unwrap_or_else(|_| Timestamp::default());
     Timestamp::from_second(ts.as_second()).unwrap_or(ts)
+}
+
+/// Returns the instant of the wall-clock `time` on `date` in Pacific time, truncated to whole seconds.
+///
+/// A time the clocks skip when daylight saving time starts is the instant that much after the change.
+pub fn instant_on(date: Date, time: Time) -> Timestamp {
+    instant(&date.to_datetime(time))
 }
 
 pub fn local_date_time(ts: Timestamp) -> DateTime {
@@ -112,6 +119,16 @@ mod tests {
         assert_eq!(input_str(&local_date_time(ts)), "2026-06-17");
         assert_eq!(year(ts), "2026");
         assert_eq!(instant(&local_date_time(ts)), ts);
+    }
+
+    #[test]
+    fn instant_on_follows_daylight_saving() {
+        use jiff::civil::{date, time};
+        // PDT in June (UTC-7), PST in December (UTC-8)
+        let summer: Timestamp = "2026-06-17T17:00:00Z".parse().unwrap();
+        assert_eq!(instant_on(date(2026, 6, 17), time(10, 0, 0, 0)), summer);
+        let winter: Timestamp = "2026-12-05T18:00:00Z".parse().unwrap();
+        assert_eq!(instant_on(date(2026, 12, 5), time(10, 0, 0, 0)), winter);
     }
 
     #[test]

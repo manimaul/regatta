@@ -5,7 +5,7 @@ use crate::cb::Cb;
 use crate::components::modal::{RgModalBody, RgModalButton, RgModalFooterRow};
 use crate::components::rg_button::{RgButton, RgButtonStyle};
 use crate::components::rg_dropdown::{RgClassDropdown, RgSeriesDropdown};
-use crate::components::rg_form::{RgForm, RgInput, RgTime};
+use crate::components::rg_form::{RgDate, RgDuration, RgForm, RgInput, RgTime};
 use crate::components::rg_race_year_selector::{use_race_year, RgRaceYearSelector};
 use crate::components::rg_spinner::RgSpinner;
 use crate::components::rg_switch::RgSwitches;
@@ -14,7 +14,9 @@ use crate::routes::async_view;
 use crate::server_fns;
 use crate::state::alerts::use_alerts;
 use crate::utils::async_state::{call, Async, Loaded};
-use crate::utils::date_util::{display_opt, now};
+use crate::utils::date_util::{display_opt, instant_on, local_date_time, now};
+use crate::utils::race_config::{class_times, race_date, race_time_limit};
+use jiff::civil::{Date, Time};
 use jiff::{SignedDuration, Timestamp};
 use leptos::either::Either;
 use leptos::prelude::*;
@@ -24,27 +26,31 @@ use regatta_common::{
 
 pub const RACE_MODAL_ID: &str = "add-edit-race";
 
+/// The time limit a new race starts with.
+pub const DEFAULT_TIME_LIMIT: SignedDuration = SignedDuration::from_hours(4);
+
 /// One class row of the race editor before it is saved.
+///
+/// The row holds only the class's start time of day: the race's date and time limit are the editor's
+/// ([`RacesEditState`]), shared by every class.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassScheduleDraft {
     pub key: u32,
     pub race_class: Option<RaceClass>,
     pub brackets: Vec<Bracket>,
-    pub start_date: Timestamp,
-    pub end_date: Timestamp,
+    /// The class start as a Pacific time of day on the race's date.
+    pub start: Time,
 }
 
 impl ClassScheduleDraft {
+    /// An empty row starting at the current minute.
     pub fn new(key: u32) -> ClassScheduleDraft {
-        let start = now();
+        let start = local_date_time(now()).time();
         ClassScheduleDraft {
             key,
             race_class: None,
             brackets: Vec::new(),
-            start_date: start,
-            end_date: start
-                .checked_add(SignedDuration::from_hours(4))
-                .unwrap_or(start),
+            start: Time::new(start.hour(), start.minute(), 0, 0).unwrap_or(start),
         }
     }
 
@@ -53,9 +59,33 @@ impl ClassScheduleDraft {
             key,
             race_class: Some(cs.race_class.clone()),
             brackets: cs.brackets.clone(),
-            start_date: cs.start_date,
-            end_date: cs.end_date,
+            start: local_date_time(cs.start_date).time(),
         }
+    }
+
+    /// Sets the row's class, dropping the brackets picked for the previous one.
+    ///
+    /// A class with exactly one bracket has it selected, since there is nothing to choose.
+    pub fn select_class(&mut self, class: Option<RaceClassBrackets>) {
+        self.brackets = match &class {
+            Some(c) if c.brackets.len() == 1 => c.brackets.clone(),
+            _ => Vec::new(),
+        };
+        self.race_class = class.map(|c| c.race_class);
+    }
+
+    /// Returns the class schedule of the row for a race on `date` with `time_limit`.
+    ///
+    /// `None` while no class is picked or the time limit is not positive.
+    pub fn class_schedule(&self, date: Date, time_limit: SignedDuration) -> Option<ClassSchedule> {
+        let race_class = self.race_class.clone()?;
+        let (start_date, end_date) = class_times(date, self.start, time_limit)?;
+        Some(ClassSchedule {
+            race_class,
+            brackets: self.brackets.clone(),
+            start_date,
+            end_date,
+        })
     }
 }
 
@@ -69,6 +99,10 @@ pub struct RacesEditState {
     pub race: RwSignal<Async<RaceSchedule>>,
     pub series: RwSignal<Async<Vec<Series>>>,
     pub classes: RwSignal<Async<Vec<RaceClassBrackets>>>,
+    /// The Pacific date every class starts on.
+    pub date: RwSignal<Date>,
+    /// The time each class has to finish, counted from its own start.
+    pub time_limit: RwSignal<SignedDuration>,
     pub drafts: RwSignal<Vec<ClassScheduleDraft>>,
     next_key: RwSignal<u32>,
     /// Runs after a save: the races list shows an alert and reloads.
@@ -88,6 +122,8 @@ impl RacesEditState {
             race: RwSignal::new(Async::Loading(None)),
             series: RwSignal::new(Async::Loading(None)),
             classes: RwSignal::new(Async::Loading(None)),
+            date: RwSignal::new(local_date_time(now()).date()),
+            time_limit: RwSignal::new(DEFAULT_TIME_LIMIT),
             drafts: RwSignal::new(Vec::new()),
             next_key: RwSignal::new(1),
             on_saved: on_saved.into(),
@@ -98,6 +134,9 @@ impl RacesEditState {
     }
 
     /// Loads the race (a default schedule for a new one) with its class times as drafts, the series and the classes.
+    ///
+    /// A new race is today's with [`DEFAULT_TIME_LIMIT`]; a saved one has the date of its earliest class start and
+    /// that class's time limit.
     pub fn reload(&self) {
         let this = *self;
         this.series.set(Async::Loading(None));
@@ -105,6 +144,8 @@ impl RacesEditState {
         this.race.set(Async::Loading(None));
         if this.race_id == 0 {
             this.drafts.set(Vec::new());
+            this.date.set(local_date_time(now()).date());
+            this.time_limit.set(DEFAULT_TIME_LIMIT);
             this.race.set(Async::Complete(RaceSchedule::default()));
         } else {
             let race_id = this.race_id;
@@ -116,6 +157,11 @@ impl RacesEditState {
                         .map(|cs| ClassScheduleDraft::from_schedule(this.take_key(), cs))
                         .collect();
                     this.drafts.set(drafts);
+                    if let Some(date) = race_date(&schedule) {
+                        this.date.set(date);
+                    }
+                    this.time_limit
+                        .set(race_time_limit(&schedule).unwrap_or(DEFAULT_TIME_LIMIT));
                     this.race.set(Async::Complete(schedule));
                 }
                 Ok(None) => this
@@ -153,14 +199,13 @@ impl RacesEditState {
         });
     }
 
-    /// Adds an empty class draft starting from the previous draft's times (classes usually start close together).
+    /// Adds an empty class draft starting at the previous draft's time (classes usually start close together).
     pub fn add_draft(&self) {
         let key = self.take_key();
         self.drafts.update(|d| {
             let mut draft = ClassScheduleDraft::new(key);
             if let Some(previous) = d.last() {
-                draft.start_date = previous.start_date;
-                draft.end_date = previous.end_date;
+                draft.start = previous.start;
             }
             d.push(draft);
         });
@@ -170,11 +215,9 @@ impl RacesEditState {
         self.drafts.update(|d| d.retain(|x| x.key != key));
     }
 
-    pub fn select_draft_class(&self, key: u32, race_class: Option<RaceClass>) {
-        self.update_draft(key, |d| {
-            d.race_class = race_class;
-            d.brackets.clear();
-        });
+    /// Sets the class of a draft; see [`ClassScheduleDraft::select_class`].
+    pub fn select_draft_class(&self, key: u32, class: Option<RaceClassBrackets>) {
+        self.update_draft(key, |d| d.select_class(class));
     }
 
     pub fn update_draft(&self, key: u32, f: impl FnOnce(&mut ClassScheduleDraft)) {
@@ -186,24 +229,20 @@ impl RacesEditState {
     }
 
     /// Returns the schedule to save, or `None` while a draft is incomplete.
+    ///
+    /// Every class starts on the editor's date at its own time and ends one time limit later.
     pub fn drafted_schedule(&self) -> Option<RaceSchedule> {
         let Async::Complete(mut schedule) = self.race.get() else {
             return None;
         };
-        let drafts = self.drafts.get();
-        let mut classes = Vec::new();
-        for d in drafts {
-            let race_class = d.race_class?;
-            if d.end_date <= d.start_date {
-                return None;
-            }
-            classes.push(ClassSchedule {
-                race_class,
-                brackets: d.brackets,
-                start_date: d.start_date,
-                end_date: d.end_date,
-            });
-        }
+        let date = self.date.get();
+        let time_limit = self.time_limit.get();
+        let classes = self
+            .drafts
+            .get()
+            .iter()
+            .map(|d| d.class_schedule(date, time_limit))
+            .collect::<Option<Vec<_>>>()?;
         if classes.is_empty() || schedule.race.name.trim().is_empty() {
             return None;
         }
@@ -390,7 +429,7 @@ pub fn RaceList(schedules: Vec<RaceSchedule>, state: RacesState) -> impl IntoVie
     }
 }
 
-/// The add/edit race form: name, series, then the class start times.
+/// The add/edit race form: name, series, the race's date and time limit, then the class start times.
 ///
 /// The class rows are edited in place with +/- buttons like the brackets of the Add Race Class modal. The race
 /// committee and correction factor are not set here: they are entered on race day
@@ -473,6 +512,13 @@ fn RaceFields(edit: RacesEditState) -> impl IntoView {
                         {(result_count > 0).then(|| view! {
                             <p class="text-muted">{format!("{result_count} result(s) are recorded for this race, so it cannot be deleted.")}</p>
                         })}
+                        <div class="mb-4">
+                            <RgDate label="Date" date=edit.date listener=move |d: Date| edit.date.set(d)/>
+                        </div>
+                        <div class="mb-4">
+                            <RgDuration label="Time limit" duration=edit.time_limit listener=move |l: SignedDuration| edit.time_limit.set(l)/>
+                            {move || (edit.time_limit.get() <= SignedDuration::ZERO).then(|| view! { <p class="text-danger-fg">"The time limit must be longer than 0:00"</p> })}
+                        </div>
                         <h6>"Race Class Start Times"</h6>
                         <hr/>
                         {async_view(edit.classes.into(), move || edit.reload(), move |classes: Vec<RaceClassBrackets>| {
@@ -494,9 +540,9 @@ fn RaceFields(edit: RacesEditState) -> impl IntoView {
     )
 }
 
-/// One class row of the race form: remove button and class picker, start and end, then the brackets as switches.
+/// One class row of the race form: remove button and class picker, start time, then the brackets as switches.
 ///
-/// The picker offers only classes no other draft has taken.
+/// The picker offers only classes no other draft has taken. The start is a time of day on the editor's date.
 #[component]
 fn EditClassSchedule(
     draft_key: u32,
@@ -523,8 +569,7 @@ fn EditClassSchedule(
             .collect::<Vec<_>>()
     });
     let current = Signal::derive(move || draft.with(|d| d.race_class.clone()));
-    let start = Signal::derive(move || draft.with(|d| d.start_date));
-    let end = Signal::derive(move || draft.with(|d| d.end_date));
+    let start = Signal::derive(move || instant_on(edit.date.get(), draft.with(|d| d.start)));
     let bracket_classes = classes;
     let brackets = Signal::derive(move || {
         let id = draft.with(|d| d.race_class.as_ref().map(|c| c.id));
@@ -536,15 +581,11 @@ fn EditClassSchedule(
     view! {
         <div class="flex items-center">
             <RgButton label="-" custom_classes=app_style::MARGIN_END click=move |()| edit.remove_draft(draft_key)/>
-            <RgClassDropdown items=available current=current handler={move |c: Option<RaceClassBrackets>| edit.select_draft_class(draft_key, c.map(|c| c.race_class))}/>
+            <RgClassDropdown items=available current=current handler={move |c: Option<RaceClassBrackets>| edit.select_draft_class(draft_key, c)}/>
         </div>
         <div class=app_style::MARGIN_TOP>
-            <RgTime label="Start" show_date=true date=start listener=move |t: Timestamp| edit.update_draft(draft_key, |d| d.start_date = t)/>
+            <RgTime label="Start" date=start listener=move |t: Timestamp| edit.update_draft(draft_key, |d| d.start = local_date_time(t).time())/>
         </div>
-        <div class=app_style::MARGIN_TOP>
-            <RgTime label="End" show_date=true date=end listener=move |t: Timestamp| edit.update_draft(draft_key, |d| d.end_date = t)/>
-        </div>
-        {move || (end.get() <= start.get()).then(|| view! { <p class="text-danger-fg">"End must be after start"</p> })}
         {move || brackets.get().map(|brackets| view! {
             <p><b>"Brackets"</b></p>
             <RgSwitches
