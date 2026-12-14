@@ -3245,7 +3245,11 @@ name = "regatta-xtask"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
+ "jiff",
+ "regatta-common",
+ "serde_json",
  "xshell",
 ]
 

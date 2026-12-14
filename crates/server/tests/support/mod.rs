@@ -96,8 +96,9 @@ pub async fn start() -> GoldenDb {
         .await
         .expect("starting the postgres container (is the container runtime up?)");
     wait_until_ready(&container).await;
-    let mut load = container
-        .exec(ExecCommand::new([
+    let (code, stderr) = exec_to_end(
+        &container,
+        ExecCommand::new([
             "psql",
             "-v",
             "ON_ERROR_STOP=1",
@@ -107,13 +108,10 @@ pub async fn start() -> GoldenDb {
             DATABASE,
             "-f",
             "/dump.sql",
-        ]))
-        .await
-        .expect("psql");
-    let code = load.exit_code().await.expect("psql exit code");
+        ]),
+    )
+    .await;
     if code != Some(0) {
-        let stderr =
-            String::from_utf8_lossy(&load.stderr_to_vec().await.unwrap_or_default()).to_string();
         panic!("loading {DUMP} failed (exit {code:?}):\n{stderr}");
     }
     let port = container
@@ -134,21 +132,45 @@ pub async fn start() -> GoldenDb {
     }
 }
 
-/// Waits until Postgres accepts connections, panicking after 30 seconds.
+/// Waits until the final Postgres server accepts connections, panicking after 30 seconds.
 ///
-/// The image's entrypoint restarts the server once after init, so readiness is polled until the final one answers.
+/// The image's entrypoint runs a first server to initialize the database, stops it and starts the final one.
+/// Readiness is asked over TCP (`-h 127.0.0.1`), which only the final server listens on: the first one answers on
+/// the Unix socket alone, and a dump loaded into it is cut off when the entrypoint stops it, leaving a database
+/// with some of its tables and none of its rows.
 async fn wait_until_ready(container: &ContainerAsync<GenericImage>) {
     for _ in 0..60 {
-        let ready = container
-            .exec(ExecCommand::new(["pg_isready", "-U", USER, "-d", DATABASE]))
-            .await
-            .expect("pg_isready");
-        if ready.exit_code().await.expect("exit code") == Some(0) {
+        let (code, _) = exec_to_end(
+            container,
+            ExecCommand::new(["pg_isready", "-h", "127.0.0.1", "-U", USER, "-d", DATABASE]),
+        )
+        .await;
+        if code == Some(0) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     panic!("postgres did not become ready");
+}
+
+/// Runs a command in the container until it has ended, and returns its exit code and its stderr.
+///
+/// The output streams are read to their end before the exit code is asked for, because that is what waits for
+/// the process. Asked while the process still runs, the exit code can read as 0: the dump's `psql` then looked
+/// finished while it was still creating tables, and the startup check that followed found half a schema.
+async fn exec_to_end(
+    container: &ContainerAsync<GenericImage>,
+    command: ExecCommand,
+) -> (Option<i64>, String) {
+    let mut exec = container
+        .exec(command)
+        .await
+        .expect("exec in the container");
+    let _ = exec.stdout_to_vec().await;
+    let stderr =
+        String::from_utf8_lossy(&exec.stderr_to_vec().await.unwrap_or_default()).to_string();
+    let code = exec.exit_code().await.expect("exit code");
+    (code, stderr)
 }
 
 /// Runs `make()`'s future to completion on a multi-thread runtime whose threads (and the calling

@@ -10,7 +10,7 @@ cargo run -p regatta-contract -- replay --base-url http://localhost:8889 --casse
 cargo run -p regatta-contract -- diff --left http://localhost:8888 --right http://localhost:8889 [--random 200 --seed 42] [--fixed-now ...]
 ```
 
-The committed `cassettes/` (277 steps) were recorded from a server started with
+The committed `cassettes/` (278 steps) were recorded from a server started with
 `REGATTA_FIXED_NOW=2026-10-14T02:10:11Z` against a `postgres:16-bookworm` container holding the
 dump. `cargo xtask contract` replays them against an in-process server
 (`crates/server/tests/contract.rs`).
@@ -73,7 +73,9 @@ In order:
    missing-id variants, so a run leaves only the admin and race 1's image behind.
 10. **Fallback** (`compare = status_and_media_type`): `/`, an unknown page, an unknown
     `/v1/api/...` path, a wrong method on a known path, `/v1/api/image/`, `/v1/api`.
-11. With `diff --random N`: N proptest-generated `POST results` / `race` / `series` / `skipper`
+11. **Version**: `GET version`, the build the server runs. Every field is volatile (compared by JSON type
+    only), because the values are the build's own.
+12. With `diff --random N`: N proptest-generated `POST results` / `race` / `series` / `skipper`
     steps (fields omitted, null or set; every scoring option and band; unicode names; unknown
     ids), deterministic from `--seed`.
 

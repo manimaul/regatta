@@ -4,10 +4,11 @@
 //! touch a DOM.
 
 use crate::state::theme::Theme;
+use regatta_common::Environment;
 
 #[cfg(feature = "hydrate")]
 mod imp {
-    use super::Theme;
+    use super::{Environment, Theme};
     use crate::state::theme::THEME_STORAGE_KEY;
     use leptos::prelude::{document, window};
     use wasm_bindgen::JsCast;
@@ -27,6 +28,16 @@ mod imp {
         if let Some(html) = document().document_element() {
             let _ = html.set_attribute("data-theme", attr);
         }
+    }
+
+    /// The environment the server wrote on `<html>` (`crate::ENVIRONMENT_ATTRIBUTE`); production when the
+    /// attribute is absent or names no environment.
+    pub fn document_environment() -> Environment {
+        document()
+            .document_element()
+            .and_then(|html| html.get_attribute(crate::ENVIRONMENT_ATTRIBUTE))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default()
     }
 
     pub fn local_storage_get(key: &str) -> Option<String> {
@@ -125,10 +136,13 @@ mod imp {
 
 #[cfg(not(feature = "hydrate"))]
 mod imp {
-    use super::Theme;
+    use super::{Environment, Theme};
 
     pub fn initial_theme() -> Theme {
         Theme::Light
+    }
+    pub fn document_environment() -> Environment {
+        Environment::Production
     }
     pub fn set_document_theme(_attr: &str) {}
     pub fn local_storage_get(_key: &str) -> Option<String> {

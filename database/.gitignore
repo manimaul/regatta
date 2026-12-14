@@ -6,3 +6,5 @@ backup/
 !audit_scoring.py
 !fix_orc_bands.py
 !db_actions.py
+# the one SQL file that is source: the one-time setup of an environment's role and database
+!db_setup.sql

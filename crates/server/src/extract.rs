@@ -151,7 +151,7 @@ impl FromRequestParts<AppState> for Admin {
         let Some(token) = token else {
             return Err(challenge());
         };
-        match auth::validate_admin_token(&state.db, &token).await {
+        match auth::validate_admin_token(&state.db, &token, state.now()).await {
             Ok(TokenCheck::Admin) => Ok(Admin),
             Ok(TokenCheck::Rejected) => Err(challenge()),
             Err(e) => Err(AppError(e).into_response()),

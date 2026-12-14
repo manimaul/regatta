@@ -14,6 +14,7 @@ pub mod people;
 pub mod races;
 pub mod results;
 pub mod series;
+pub mod version;
 
 use crate::fallback;
 use crate::AppState;
@@ -100,5 +101,7 @@ pub fn api_router() -> Router<AppState> {
         // ORC
         .route("/orcCert", get(orc::get_cert).post(orc::post_cert))
         .route("/orcCerts", get(orc::all_certs))
+        // the running build
+        .route("/version", get(version::get_version))
         .method_not_allowed_fallback(fallback::site)
 }

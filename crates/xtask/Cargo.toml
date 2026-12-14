@@ -7,6 +7,13 @@ publish.workspace = true
 description = "Build, image and deploy tasks: `cargo xtask <task>`"
 
 [dependencies]
+# the `/v1/api/version` body and path, and the environment names the server accepts
+regatta-common = { workspace = true }
 anyhow = { workspace = true }
+# the bearer token `verify` probes an admin route with
+base64 = { workspace = true }
 clap = { workspace = true }
+# the UTC date and time in an image tag
+jiff = { workspace = true }
+serde_json = { workspace = true }
 xshell = { workspace = true }

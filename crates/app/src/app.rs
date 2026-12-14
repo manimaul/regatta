@@ -1,9 +1,11 @@
-//! The page frame (nav bar, alerts, the routed screen, footer) and the 15 routes, mounted by [`App`].
+//! The page frame (staging banner, nav bar, alerts, the routed screen, footer) and the 15 routes, mounted by
+//! [`App`].
 
 use crate::chart::resize_observer::observe_scroll_height;
 use crate::components::alerts::Alerts;
 use crate::components::nav_bar::NavBar;
 use crate::components::rg_grid::{Customizer, RgContainerType, RgDiv, RgGrid, RgSpace, RgSz};
+use crate::components::staging_banner::StagingBanner;
 use crate::components::ElementIds;
 use crate::routes::*;
 use crate::state::alerts::provide_alerts;
@@ -40,7 +42,8 @@ pub fn App() -> impl IntoView {
     }
 }
 
-/// The app root: the grid with the nav bar, the alerts, `#route_content` and the footer.
+/// The app root: the grid with the staging banner (on a staging server), the nav bar, the alerts,
+/// `#route_content` and the footer.
 ///
 /// Every route renders in `SsrMode::Async` (D11, `docs/explore_implemented/rust_port.md`): the server awaits the
 /// screen's resources and sends one complete document with the data in the markup (checked by
@@ -54,6 +57,7 @@ pub fn App() -> impl IntoView {
 fn PageFrame() -> impl IntoView {
     view! {
         <RgGrid r#type=RgContainerType::ContainerFluid>
+            <StagingBanner/>
             <Suspense fallback=|| ()>
                 <NavBar/>
             </Suspense>

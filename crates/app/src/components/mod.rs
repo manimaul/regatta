@@ -24,6 +24,7 @@ pub mod rg_sortable;
 pub mod rg_spinner;
 pub mod rg_switch;
 pub mod rg_table;
+pub mod staging_banner;
 pub mod theme_toggle;
 pub mod time_row;
 
@@ -47,6 +48,7 @@ pub use rg_sortable::*;
 pub use rg_spinner::*;
 pub use rg_switch::*;
 pub use rg_table::*;
+pub use staging_banner::*;
 pub use theme_toggle::*;
 pub use time_row::*;
 

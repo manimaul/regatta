@@ -4,11 +4,13 @@
 //! |---|---|---|
 //! | `REGATTA_DB_URL=postgres://u:p@host:5432/regatta` | `--db-url` | the database |
 //! | `REGATTA_BIND=0.0.0.0:8888` | `--bind` | listen address (`LEPTOS_SITE_ADDR` wins when set) |
+//! | `REGATTA_ENVIRONMENT=production` | `--environment` | `production` or `staging`: staging marks its pages and is not indexed |
 //! | `REGATTA_FIXED_NOW=<instant>` | `--fixed-now` | test only: a fixed "now" |
 //! | `RUST_LOG` | | tracing filter |
 
 use clap::Parser;
 use jiff::Timestamp;
+use regatta_common::Environment;
 
 /// The database URL used without `REGATTA_DB_URL`: the database of `database/docker-compose.yaml`.
 pub const DEFAULT_DB_URL: &str = "postgres://regatta_admin:mysecretpassword@localhost:5432/regatta";
@@ -25,10 +27,20 @@ pub struct Config {
     /// Address to listen on.
     #[arg(long, env = "REGATTA_BIND", default_value = DEFAULT_BIND)]
     pub bind: String,
+    /// The deployment environment, `production` or `staging`. A staging server shows a banner on every page and
+    /// answers every request with `X-Robots-Tag: noindex`.
+    #[arg(long, env = "REGATTA_ENVIRONMENT", default_value = "production", value_parser = parse_environment)]
+    pub environment: Environment,
     /// Test only: a fixed ISO-8601 instant used as "now" for series standings and
     /// `LoginResponse.expires`. Absent or blank, the wall clock is used.
     #[arg(long, env = "REGATTA_FIXED_NOW", value_parser = parse_fixed_now)]
     pub fixed_now: Option<Timestamp>,
+}
+
+fn parse_environment(value: &str) -> Result<Environment, String> {
+    value
+        .parse::<Environment>()
+        .map_err(|e| format!("REGATTA_ENVIRONMENT: {e}"))
 }
 
 fn parse_fixed_now(value: &str) -> Result<Timestamp, String> {
@@ -75,5 +87,20 @@ mod tests {
             .unwrap();
         assert_eq!(ts.to_string(), "2026-10-14T02:10:11Z");
         assert!(parse_fixed_now_value(Some("yesterday")).is_err());
+    }
+
+    #[test]
+    fn environment_is_production_or_staging_and_nothing_else() {
+        assert_eq!(parse_environment("production"), Ok(Environment::Production));
+        assert_eq!(parse_environment("staging"), Ok(Environment::Staging));
+        let error = parse_environment("stagin").unwrap_err();
+        assert!(error.starts_with("REGATTA_ENVIRONMENT: "), "{error}");
+        assert!(
+            parse_environment("").is_err(),
+            "a blank value is not production"
+        );
+        let config = Config::try_parse_from(["regatta", "--environment", "staging"]).unwrap();
+        assert_eq!(config.environment, Environment::Staging);
+        assert!(Config::try_parse_from(["regatta", "--environment", "test"]).is_err());
     }
 }

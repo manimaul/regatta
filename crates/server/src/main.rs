@@ -46,7 +46,8 @@ async fn run() -> Result<()> {
     if let Some(now) = config.fixed_now {
         tracing::warn!("fixed clock: now = {now} (REGATTA_FIXED_NOW is for tests only)");
     }
-    let state = AppState::new(Db::new(pool), config.fixed_now);
+    tracing::info!("environment: {}", config.environment);
+    let state = AppState::new(Db::new(pool), config.fixed_now).with_environment(config.environment);
     let bind = if leptos_env_configured() {
         state.leptos_options.site_addr.to_string()
     } else {

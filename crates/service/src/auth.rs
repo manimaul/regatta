@@ -89,11 +89,13 @@ pub async fn create_login_response(
     }))
 }
 
-/// Tells whether a token is unexpired and signed with the stored hash.
+/// Tells whether a token is unexpired at `now` and signed with the stored hash.
 ///
-/// Expiry is checked against the wall clock, not `REGATTA_FIXED_NOW`.
-pub fn validate_hash(response: &LoginResponse, record: &AuthRecord) -> bool {
-    if response.expires.duration_since(Timestamp::now()) <= SignedDuration::ZERO {
+/// `now` is [`crate::Config::now`], the clock [`create_login_response`] stamps `expires` from: the wall clock, or
+/// `REGATTA_FIXED_NOW` under test. Measured against the wall clock instead, a token issued under the fixed clock
+/// expires 30 days after that fixed instant, and the contract recordings stop replaying.
+pub fn validate_hash(response: &LoginResponse, record: &AuthRecord, now: Timestamp) -> bool {
+    if response.expires.duration_since(now) <= SignedDuration::ZERO {
         return false;
     }
     time_stamp_hash(response.expires, &response.salt, &record.hash) == response.hash_of_hash
@@ -150,19 +152,19 @@ pub fn parse_token(token: &str) -> Result<LoginResponse> {
 /// Checks that a token grants admin access.
 ///
 /// While no admin exists every token is accepted (bootstrap); afterwards the token must parse, name a stored
-/// auth record and pass [`validate_hash`].
+/// auth record and pass [`validate_hash`] at `now` ([`crate::Config::now`]).
 ///
 /// # Errors
 ///
 /// - Returns `Err` if a query fails.
 /// - Returns `Err` if an admin exists and the token does not parse (see [`parse_token`]).
-pub async fn validate_admin_token(db: &Db, token: &str) -> Result<TokenCheck> {
+pub async fn validate_admin_token(db: &Db, token: &str, now: Timestamp) -> Result<TokenCheck> {
     if !db.admin_exists().await? {
         return Ok(TokenCheck::Admin);
     }
     let login = parse_token(token)?;
     match db.get_auth(login.id).await? {
-        Some(record) if validate_hash(&login, &record) => Ok(TokenCheck::Admin),
+        Some(record) if validate_hash(&login, &record, now) => Ok(TokenCheck::Admin),
         _ => Ok(TokenCheck::Rejected),
     }
 }
@@ -398,19 +400,35 @@ mod tests {
             salt: "salt".into(),
             expires,
         };
-        assert!(validate_hash(&good, &record));
+        let now = Timestamp::now();
+        assert!(validate_hash(&good, &record, now));
+        assert!(
+            !validate_hash(&good, &record, expires),
+            "expired at the instant it expires"
+        );
         let wrong = LoginResponse {
             hash_of_hash: "x".into(),
             ..good.clone()
         };
-        assert!(!validate_hash(&wrong, &record));
+        assert!(!validate_hash(&wrong, &record, now));
         let expired_at: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
         let expired = LoginResponse {
             hash_of_hash: time_stamp_hash(expired_at, "salt", &record.hash),
             expires: expired_at,
             ..good
         };
-        assert!(!validate_hash(&expired, &record));
+        assert!(!validate_hash(&expired, &record, now));
+        // the fixed test clock: a token stamped from it stays valid at it, whatever the wall clock says
+        let fixed: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+        let fixed_expires = fixed.checked_add(EXPIRES_IN).unwrap();
+        let under_fixed_clock = LoginResponse {
+            id: 1,
+            hash_of_hash: time_stamp_hash(fixed_expires, "salt", &record.hash),
+            salt: "salt".into(),
+            expires: fixed_expires,
+        };
+        assert!(validate_hash(&under_fixed_clock, &record, fixed));
+        assert!(!validate_hash(&under_fixed_clock, &record, now));
     }
 
     #[test]

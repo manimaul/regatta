@@ -186,6 +186,7 @@ required unless the `auth` table is empty (bootstrap).
 | GET | orcCert | admin | `refNo` | OrcCertificate (from data.orc.org) · 204 · 400 |
 | GET | orcCerts | admin | | [OrcCertificate] |
 | POST | orcCert | admin | OrcCertificate | OrcCertificate · 404 text · 400 text |
+| GET | version | — | | BuildVersion (the running build: `version`, `gitHash`, `gitBranch`, `dirty`, `buildDate`) |
 | any | anything else | — | | 200 `text/html` (today `index.html`; after the port the server-rendered shell with the NotFound view) |
 
 Cross-cutting (`StatusPages.kt`): an exception whose cause chain has SQLSTATE `23503` → 409 text

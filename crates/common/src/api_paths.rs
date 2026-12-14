@@ -41,3 +41,7 @@ pub const ORC_CERT: &str = "/orcCert";
 pub const ORC_CERTS: &str = "/orcCerts";
 
 pub const IMAGE: &str = "/image";
+
+/// The build the server is running, as a [`crate::BuildVersion`]. Public, so a deploy can check which build a
+/// host serves.
+pub const VERSION: &str = "/version";

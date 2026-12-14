@@ -1,7 +1,8 @@
 //! SSR integration tests: every screen rendered through the router over the golden dump.
 //!
 //! Each route answers 200 `text/html` with its data already in the markup (not just a shell), the nav bar follows the
-//! auth cookie, the theme cookie sets `data-theme`, and every unknown path (including under `/v1/api`) is the shell
+//! auth cookie, the theme cookie sets `data-theme`, a staging server marks every page and answers `noindex`, and
+//! every unknown path (including under `/v1/api`) is the shell
 //! with the NotFound view and 200, as the contract cassettes record for the fallback (T7 in
 //! `docs/explore_implemented/rust_port.md`).
 
@@ -12,14 +13,17 @@ use axum::http::{Request, StatusCode};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use http_body_util::BodyExt;
 use regatta_app::app::NOT_FOUND_TEXT;
-use regatta_common::{AuthRecord, Login, VersionInfo};
-use regatta_server::{build_router, App, AppState};
+use regatta_app::components::STAGING_BANNER_TEXT;
+use regatta_common::{AuthRecord, Environment, Login, VersionInfo};
+use regatta_server::{build_router, App, AppState, X_ROBOTS_TAG};
 use regatta_service::auth;
 use tower::ServiceExt;
 
 struct Page {
     status: StatusCode,
     content_type: String,
+    /// The `X-Robots-Tag` response header, which only a staging server sets.
+    robots: Option<String>,
     html: String,
 }
 
@@ -45,10 +49,15 @@ async fn get(app: &App, path: &str, cookie: Option<&str>) -> Page {
         .get("content-type")
         .map(|v| v.to_str().unwrap().to_string())
         .unwrap_or_default();
+    let robots = response
+        .headers()
+        .get(X_ROBOTS_TAG)
+        .map(|v| v.to_str().unwrap().to_string());
     let body = response.into_body().collect().await.unwrap().to_bytes();
     Page {
         status,
         content_type,
+        robots,
         // without the `<!>` text-node markers that erased components put inside elements
         html: String::from_utf8(body.to_vec()).unwrap().replace("<!>", ""),
     }
@@ -214,6 +223,46 @@ async fn routes_render_with_their_data_and_follow_the_cookies_body() {
     assert!(dark.has("data-theme=\"dark\""), "the theme cookie");
     let dark_too = html(&app, "/series", Some("a=b; theme=dark; c=d")).await;
     assert!(dark_too.has("data-theme=\"dark\""));
+
+    // ---- environment: production carries no mark; staging a banner on every page and noindex on everything ----
+    assert!(!home.has(STAGING_BANNER_TEXT), "no banner on production");
+    assert!(
+        !home.has("data-environment"),
+        "production's <html> is unmarked"
+    );
+    assert_eq!(home.robots, None, "production is indexed");
+    let staging = build_router(
+        AppState::new(
+            golden.db.clone(),
+            Some(support::DUMP_INSTANT.parse().unwrap()),
+        )
+        .with_environment(Environment::Staging),
+    );
+    for path in [
+        "/",
+        "/series",
+        "/races/results/view/1?nonav",
+        "/no/such/page",
+    ] {
+        let page = html(&staging, path, None).await;
+        assert!(
+            page.has("class=\"rg-staging-banner\""),
+            "{path}: the banner"
+        );
+        assert!(page.has(STAGING_BANNER_TEXT), "{path}: the banner's text");
+        assert!(
+            page.has("data-environment=\"staging\""),
+            "{path}: the environment the browser hydrates with"
+        );
+        assert_eq!(page.robots.as_deref(), Some("noindex"), "{path}");
+    }
+    let staging_api = get(&staging, "/v1/api/allSeries", None).await;
+    assert_eq!(staging_api.status, StatusCode::OK);
+    assert_eq!(
+        staging_api.robots.as_deref(),
+        Some("noindex"),
+        "the REST API is not indexed either"
+    );
 
     // ---- unknown paths: the shell with the NotFound view, 200 ----
     let missing = html(&app, "/no/such/page", None).await;

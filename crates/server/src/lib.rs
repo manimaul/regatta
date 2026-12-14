@@ -5,6 +5,8 @@
 //! - The Leptos server functions under [`SERVER_FN_PREFIX`] that the UI calls (`crates/app/src/server_fns.rs`).
 //! - The server-rendered UI (`regatta_app`), with the site files and the shell under the [`fallback`].
 //!
+//! A staging server ([`Environment::Staging`]) adds `X-Robots-Tag: noindex` to every response of all three.
+//!
 //! [`build_router`] assembles them over an [`AppState`]; [`error`], [`extract`] and [`respond`] give the REST handlers
 //! the request and response shapes the cassettes record. Those shapes are listed in "Quirks to reproduce" in
 //! `docs/explore_implemented/rust_port.md`.
@@ -23,6 +25,7 @@ pub mod routes;
 
 use axum::body::Body;
 use axum::extract::{FromRef, Request, State};
+use axum::http::{HeaderName, HeaderValue};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::Router;
@@ -30,9 +33,14 @@ use jiff::Timestamp;
 use leptos::prelude::*;
 use leptos_axum::{generate_route_list, LeptosRoutes};
 use regatta_app::server_fns::ssr::FixedNow;
+use regatta_common::Environment;
 use regatta_service::Db;
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+/// The response header a staging server sets to `noindex` on everything it answers.
+pub const X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
 
 /// The server-function prefix: `/api/<name>`, never `/v1/api` (the REST contract).
 pub const SERVER_FN_PREFIX: &str = "/api";
@@ -43,6 +51,9 @@ pub struct AppState {
     pub db: Db,
     /// The `REGATTA_FIXED_NOW` test clock: when set, the `now` of series standings and of `LoginResponse.expires`.
     pub fixed_now: Option<Timestamp>,
+    /// The deployment environment, from `REGATTA_ENVIRONMENT`. Staging pages carry a banner, and every staging
+    /// response the `X-Robots-Tag: noindex` header.
+    pub environment: Environment,
     /// Where the site files are, the output name of the wasm bundle, dev reload: from cargo-leptos's
     /// `LEPTOS_*` environment, else the defaults of the root `Cargo.toml`'s metadata.
     pub leptos_options: LeptosOptions,
@@ -55,12 +66,20 @@ impl FromRef<AppState> for LeptosOptions {
 }
 
 impl AppState {
+    /// Creates the state of a production server; [`AppState::with_environment`] makes it a staging one.
     pub fn new(db: Db, fixed_now: Option<Timestamp>) -> AppState {
         AppState {
             db,
             fixed_now,
+            environment: Environment::Production,
             leptos_options: leptos_options(),
         }
+    }
+
+    /// Returns the state with the deployment environment the server was started as.
+    pub fn with_environment(mut self, environment: Environment) -> AppState {
+        self.environment = environment;
+        self
     }
 
     /// Returns the fixed clock when one is configured, else the wall clock.
@@ -68,13 +87,16 @@ impl AppState {
         regatta_service::config::now(self.fixed_now)
     }
 
-    /// Returns the context provider for server functions and rendered pages: the [`Db`] and the [`FixedNow`] clock.
+    /// Returns the context provider for server functions and rendered pages: the [`Db`], the [`FixedNow`] clock and
+    /// the [`Environment`], which the shell and the staging banner read.
     pub fn leptos_context(&self) -> impl Fn() + Clone + Send + Sync + 'static {
         let db = self.db.clone();
         let fixed_now = FixedNow(self.fixed_now);
+        let environment = self.environment;
         move || {
             provide_context(db.clone());
             provide_context(fixed_now);
+            provide_context(environment);
         }
     }
 }
@@ -113,7 +135,9 @@ pub type App = tower::util::MapRequest<Router, fn(Request) -> Request>;
 /// In match order: the REST routes under `/v1/api`; the server functions under `/api`; the UI routes rendered by
 /// Leptos; the site files and the rendered shell (`NotFound`) for everything else, always 200 (the contract
 /// cassettes record 200 `text/html` for unknown paths). Compression (`Vary: Accept-Encoding`) and the collapse of
-/// repeated slashes in the path (`/v1/api//series` answers like `/v1/api/series`) sit on top.
+/// repeated slashes in the path (`/v1/api//series` answers like `/v1/api/series`) sit on top. A staging server
+/// ([`AppState::environment`]) also sets [`X_ROBOTS_TAG`] to `noindex` on every response, the site files included,
+/// so that search engines do not list the copy beside the real site.
 pub fn build_router(state: AppState) -> App {
     let routes = generate_route_list(regatta_app::App);
     for route in &routes {
@@ -131,8 +155,15 @@ pub fn build_router(state: AppState) -> App {
         })
         .fallback(fallback::site)
         .method_not_allowed_fallback(fallback::site)
-        .layer(CompressionLayer::new())
-        .with_state(state);
+        .layer(CompressionLayer::new());
+    let router = match state.environment {
+        Environment::Production => router,
+        Environment::Staging => router.layer(SetResponseHeaderLayer::overriding(
+            X_ROBOTS_TAG,
+            HeaderValue::from_static("noindex"),
+        )),
+    };
+    let router = router.with_state(state);
     ServiceBuilder::new()
         .map_request(collapse_slashes as fn(Request) -> Request)
         .service(router)

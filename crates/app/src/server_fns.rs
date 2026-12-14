@@ -187,7 +187,7 @@ pub mod ssr {
             return Ok(());
         }
         let token = cookie_token().ok_or_else(unauthorized)?;
-        match auth::validate_admin_token(db, &token).await {
+        match auth::validate_admin_token(db, &token, now()).await {
             Ok(TokenCheck::Admin) => Ok(()),
             Ok(TokenCheck::Rejected) | Err(_) => Err(unauthorized()),
         }
@@ -211,7 +211,7 @@ pub mod ssr {
         let Some(record) = db.get_auth(login.id).await.map_err(internal)? else {
             return Ok(None);
         };
-        if !auth::validate_hash(&login, &record) {
+        if !auth::validate_hash(&login, &record, now()) {
             return Ok(None);
         }
         Ok(Some((

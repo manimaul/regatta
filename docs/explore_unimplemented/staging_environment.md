@@ -3,8 +3,10 @@
 Plan for a second, complete Regatta environment that every change reaches before production.
 
 Status: planned on 2026-12-10, revised on 2026-12-14 to run staging in the `mxstaging`
-namespace. Nothing is implemented. The decisions in [Decisions](#decisions) are proposals until
-step 0 confirms them.
+namespace. Step 0's measurements were taken on 2026-12-14, and they changed how each
+environment's database endpoint is named ([Design](#one-set-of-manifests-two-environments)).
+Nothing else is done. The decisions in [Decisions](#decisions) are proposals until step 0's
+last item confirms them.
 
 ## Goal
 
@@ -37,6 +39,14 @@ the `mxstaging` namespace as read on 2026-12-14.
   returns it as data, so nothing can check which build a host serves.
 - `database/db_actions.py` knows `prod` and `dev`. It reads the role from the `REGATTA_PG_*`
   variables and the managed server's endpoint from two variables that belong to another project.
+- **A pod does not dial the managed server; it dials the relay.** `REGATTA_PG_HOST` and `_PORT`,
+  which `k8s-apply-secrets` writes into the pod's URL, hold
+  `njord-db-relay.mxmariner.svc.cluster.local:6432`: njord's `hostNetwork` DaemonSet, which
+  forwards TCP to the managed server from the node's IPv6 address. A pod's direct connection
+  goes over IPv4, which is billed. TLS (`sslmode=require`) passes through the relay end to end,
+  and the relay does not pool. Its name resolves only inside the cluster, which is why
+  `db_actions.py` reads the managed server's own endpoint from other variables. `mxstaging` has
+  a relay of its own under the same Service name and port, 3 of 3 ready.
 - **A server on an empty database is open.** `startup::prepare` applies the baseline schema, and
   while the `auth` table is empty every request is admin (bootstrap mode). On a public host that
   means anyone can create the first admin. Staging's database must hold an admin before its
@@ -51,8 +61,8 @@ the `mxstaging` namespace as read on 2026-12-14.
 - **`mxstaging` exists, and it is njord's namespace first.** njord's bootstrap created it, and it
   holds njord's staging chart server and ingest worker, its `njord-db-relay` DaemonSet, an NFS
   provisioner and mxmariner.com's staging pod. What a Regatta there finds:
-  - The `ghreg` pull secret, which njord's and mxmariner.com's pods pull with. Whether its token
-    can read `ghcr.io/manimaul/regatta` is not known (step 0).
+  - The `ghreg` pull secret, which njord's and mxmariner.com's pods pull with. It holds the
+    token `mxmariner`'s `ghreg` holds, which production's Regatta pod pulls with.
   - A memory quota, `njord-memory` (njord's `deploy/k8s/staging.yaml`): 2Gi of requests and 4Gi
     of limits, with 1136Mi and 2016Mi in use. A quota on memory makes a request and a limit
     mandatory on every pod in the namespace; Regatta's pod has both.
@@ -105,10 +115,15 @@ the managed PostgreSQL server production uses. The data and the credentials are 
 CPU, disk and connection limit are shared. Staging runs the PostgreSQL version production runs,
 so a schema change rehearsed there is faithful.
 
-- `REVOKE CONNECT ON DATABASE regatta_staging FROM PUBLIC`, and the same on `regatta` if step 0
-  finds it missing, so neither role can open the other's database.
+- `REVOKE CONNECT ON DATABASE regatta_staging FROM PUBLIC`, so `regatta_admin` cannot open it.
+  `regatta` already has it revoked (step 0), so `regatta_staging` cannot open production's.
 - `ALTER ROLE regatta_staging CONNECTION LIMIT 25`: a pod pools at most 10 connections, a
-  rollout runs two pods for a moment, and a `psql` session fits on top.
+  rollout runs two pods for a moment, and a `psql` session fits on top. It is a cap, not a
+  reservation: the server allows 97 client connections, 9 were open when measured, and the
+  pools on it at their maximums already pass 97 on paper.
+- Staging's pod reaches the server through `mxstaging`'s relay and production's through
+  `mxmariner`'s. Both forward to the one managed server; the role and the database in the URL
+  decide what a pod can read.
 
 ### D3. What data staging holds
 
@@ -174,6 +189,10 @@ production onto the templates recreates nothing.
 | `REGATTA_ENVIRONMENT` | `production` | `staging` |
 | PriorityClass | none (no `priorityClassName` line) | `njord-staging` |
 | Database, role (in the secret's URL) | `regatta`, `regatta_admin` | `regatta_staging`, `regatta_staging` |
+| Database host and port (in the secret's URL) | `njord-db-relay.mxmariner.svc.cluster.local:6432` | `njord-db-relay.mxstaging.svc.cluster.local:6432` |
+
+The relay's name follows from the namespace, so it is the environment's and not a variable.
+Production's is the value its secret holds today.
 
 Everything else is a literal, the same in both: the object names (`regatta-deployment`,
 `regatta-service`, `regatta-scaler`, `regatta-cert`, the Ingress `regatta`, the secret
@@ -207,11 +226,14 @@ file and one changed script:
 
   | Staging | Production | Read by |
   |---|---|---|
-  | `REGATTA_STAGING_PG_HOST`, `_PG_PORT`, `_PG_PASS` | `REGATTA_PRODUCTION_PG_HOST`, `_PG_PORT`, `_PG_PASS` | `k8s-apply-secrets`, `db_actions.py` |
+  | `REGATTA_STAGING_PG_PASS` | `REGATTA_PRODUCTION_PG_PASS` | `k8s-apply-secrets`, `db_actions.py` |
+  | `REGATTA_STAGING_PG_HOST`, `_PG_PORT` | `REGATTA_PRODUCTION_PG_HOST`, `_PG_PORT` | `db_actions.py` and step 4's `psql`: the managed server's endpoint, which the operator's machine can reach |
   | `REGATTA_STAGING_ADMIN_USER`, `_ADMIN_PASS` | none | `db_actions.py restore-staging` |
 
-  The database name and role are the environment's and are not variables. `REGATTA_PG_HOST`,
-  `_PORT`, `_USER` and `_PASS` are no longer read; the xtask says so when one is set.
+  The database name, the role and the relay a pod dials are the environment's and are not
+  variables, so `cargo xtask` reads a password and nothing else. Both environments' `_PG_HOST`
+  and `_PG_PORT` name the one managed server today. `REGATTA_PG_HOST`, `_PORT`, `_USER` and
+  `_PASS` are no longer read; the xtask says so when one is set.
 - `REGATTA_KUBE_CONTEXT`, optional: when set, a task that reads or changes the cluster stops
   unless `kubectl config current-context` is that context.
 - **Dry run is the default.** A task that changes the registry or the cluster prints the
@@ -225,10 +247,16 @@ both environments and feeds each the other's values:
 
 - Every object in a rendered manifest has a `metadata.namespace`, and it is the environment's.
   An object without one would land in the `kubectl` context's default namespace.
-- A manifest rendered for one environment must not contain the other's namespace, host,
-  database, role or PriorityClass.
+- A manifest rendered for one environment must not contain the other's namespace, host, relay
+  or PriorityClass.
+- The database secret's URL is the environment's, compared whole: its role, its relay and its
+  database, with `sslmode=require`. The role and the database are checked there and not as
+  words anywhere in a manifest, because production's database is named `regatta`, as the
+  Ingress is in both environments.
+- The Deployment starts the server as the environment (`REGATTA_ENVIRONMENT`).
 - No placeholder is left unfilled.
-- A server manifest whose image tag is `latest` is refused.
+- A server manifest whose image does not name a build (`<date>-<hash>`) is refused, `latest`
+  among them.
 
 Values are compared whole, never as substrings: `staging-regatta.mxmariner.com` contains both
 `regatta.mxmariner.com` and the namespace `mxmariner`, and `regatta_staging` contains `regatta`.
@@ -260,8 +288,10 @@ A value written into a manifest as a literal where a placeholder belongs is caug
   `--env production k8s-apply-server` would put whatever commit is checked out onto production
   and bypass staging.
 - **`verify`** compares `/v1/api/version` with the tag the Deployment runs, and checks that an
-  admin route called with a logged-out client's `Bearer none` is refused: a 2xx means the
-  environment is in bootstrap mode.
+  admin route called with a well-formed token that expired in 2000 answers 401: a 2xx means the
+  environment is in bootstrap mode. The logged-out client's `Bearer none` cannot be the probe:
+  once an admin exists the server answers a bearer value it cannot parse with a 500, which the
+  contract cassettes pin.
 - **`k8s-delete-server` is staging-only.** It is the one task that removes an Ingress and a
   Deployment, and only the namespace separates staging's from production's of the same name;
   production's are removed by hand.
@@ -289,65 +319,92 @@ A value written into a manifest as a literal where a placeholder belongs is caug
 | `restore-dev` | the local container | unchanged |
 
 `restore-staging` connects as `regatta_staging` to `regatta_staging` and to nothing else. The
-script stops reading another project's variables for the endpoint.
+script reads the managed server's endpoint from `REGATTA_<ENV>_PG_HOST` and `_PG_PORT`, and
+stops reading another project's variables for it.
 
 ## Steps
 
 ### 0. Measure and confirm
 
-Read-only, from the managed server as `regatta_admin` and from the cluster.
+Read-only, from the managed server as `regatta_admin` and from the cluster. Measured on
+2026-12-14.
 
-- [ ] The size of the `regatta` database, and the managed plan's free disk.
-- [ ] `datacl` of `regatta`: whether `CONNECT` is already revoked from `PUBLIC`.
-- [ ] The server's PostgreSQL version, `max_connections` and the connections open now.
-      Production may hold 30 (three pods of 10) and staging 25.
-- [ ] Production's peak memory over a race evening, from Prometheus, against the 256Mi limit.
-- [ ] The `ghreg` token in `mxstaging` can read `ghcr.io/manimaul/regatta`. It can if the secret
-      holds the token `mxmariner`'s `ghreg` holds, which production's pod pulls with today.
-- [ ] `kubectl -n mxstaging describe resourcequota njord-memory` still leaves room for two
-      Regatta pods (128Mi of requests, 512Mi of limits), and `kubectl get priorityclass
-      njord-staging` finds it. A pod that names a PriorityClass that does not exist is refused.
+- [x] The size of the `regatta` database: 9.4 MB (9374 kB), its largest table 448 kB.
+      `regatta_staging` will be the same size.
+- [x] `datacl` of `regatta`: `{=T/regatta_admin,regatta_admin=CTc/regatta_admin}`. `PUBLIC`
+      holds `TEMPORARY` alone, so `CONNECT` is already revoked and production needs no change.
+- [x] The server: PostgreSQL 17.11, `max_connections` 100 with 3 reserved for superusers, so 97
+      for clients. 9 were open, one of them production Regatta's. Production may hold 30 (three
+      pods of 10) and staging 25.
+- [x] The admin that runs `db_setup.sql` is `akmadmin`: `CREATEDB` and `CREATEROLE`, not a
+      superuser, and already a member of every product's role with the admin option.
+- [x] The `ghreg` secret in `mxstaging` holds the registry, user and token `mxmariner`'s holds
+      (compared by hash), which production's pod pulls `ghcr.io/manimaul/regatta` with today.
+- [x] `njord-memory` holds 1136Mi of 2Gi requests and 2016Mi of 4Gi limits, which leaves room
+      for two Regatta pods (128Mi, 512Mi). No CronJob is in the namespace and no pod there has
+      restarted. The PriorityClass `njord-staging` exists (-100, `Never`).
+- [x] `mxstaging`'s `njord-db-relay` is 3 of 3 ready behind its Service on port 6432.
 - [ ] D1 to D5 confirmed.
 
 ### 1. Server: version route and environment setting
 
 No cluster change. Ships to production with the first promote (step 5).
 
-- [ ] `GET /v1/api/version`, its path constant in `crates/common/src/api_paths.rs`, and a
-      contract step with volatile fields.
-- [ ] `REGATTA_ENVIRONMENT` in `crates/service/src/config.rs`; the staging banner; the
-      `X-Robots-Tag` header. The value reaches the browser the way the session does, so the
-      server render and hydration agree.
-- [ ] SSR tests: the banner renders for `staging` and not for `production`.
-- [ ] Acceptance: `cargo test --workspace`, `cargo xtask golden` and `cargo xtask contract`
+- [x] `GET /v1/api/version`, its path constant in `crates/common/src/api_paths.rs`, and a
+      contract step with volatile fields (step 278).
+- [x] `REGATTA_ENVIRONMENT` in `crates/service/src/config.rs`; the staging banner; the
+      `X-Robots-Tag` header. The value reaches the browser the way the theme does, as an
+      attribute of `<html>` (`data-environment="staging"`, absent on production), so the server
+      render and hydration agree and production's markup is unchanged.
+- [x] SSR tests: the banner renders for `staging` and not for `production`.
+- [x] Acceptance: `cargo test --workspace`, `cargo xtask golden` and `cargo xtask contract`
       pass; the golden files are unchanged.
+
+Two defects in the tests surfaced here and were fixed with this step, 2026-12-14:
+
+- A bearer token's expiry was measured against the wall clock while `REGATTA_FIXED_NOW` stamped
+  it, so every admin step of the contract replay had failed since 2026-11-13, 30 days after the
+  recorded instant. The expiry check now uses the server's clock, which is the wall clock
+  unless that test-only variable is set.
+- The golden and contract harness read the exit code of the dump's `psql` before it had
+  finished under podman, and the server's startup check then ran on a half-loaded database. The
+  harness now reads the command's output to its end first.
 
 ### 2. `cargo xtask`: environments, immutable tags, `promote`
 
 No cluster change.
 
-- [ ] The `Environment` type and `--env`, default `staging`; `-n` on every `kubectl` call;
+- [x] The `Environment` type and `--env`, default `staging`; `-n` on every `kubectl` call;
       `--execute`; the per-environment variables; the old variables reported as ignored;
       `REGATTA_KUBE_CONTEXT`.
-- [ ] The image tag `<date>-<hash>`; `deploy-server` staging-only; `promote`; `verify`;
+- [x] The image tag `<date>-<hash>`; `deploy-server` staging-only; `promote`; `verify`;
       `render`; `k8s-delete-server` staging-only.
-- [ ] The isolation checks and their unit tests.
-- [ ] `README.MD`, `CLAUDE.md` and the module doc of `crates/xtask/src/main.rs` in the same
+- [x] The isolation checks and their unit tests.
+- [x] `README.MD`, `CLAUDE.md` and the module doc of `crates/xtask/src/main.rs` in the same
       change: `deploy-server` changes meaning, so the old text becomes dangerous.
+
+Until production's first `promote`, its Deployment runs `:latest`, which names no build, so
+`--env production k8s-apply-server`, `render server` without `--tag` and `verify` refuse.
 
 ### 3. Manifests and database scripts
 
 No cluster change: production keeps running what was applied before, until its first `promote`.
 
-- [ ] The placeholders in `k8s_deploy/server.yaml` and `secrets.yaml`, the namespace on every
+- [x] The placeholders in `k8s_deploy/server.yaml` and `secrets.yaml`, the namespace on every
       object among them; `imagePullPolicy: IfNotPresent`; `k8s_deploy/k8s_init.sh` takes the
       environment.
-- [ ] `database/db_setup.sql`, run once against a local PostgreSQL as a non-superuser admin.
-- [ ] `db_actions.py`: `restore-staging`, the per-environment variables, and a test of the
-      `auth` replacement against the dev container (log in with the staging admin; a token
-      minted before the restore is refused).
-- [ ] Acceptance: `cargo xtask --env production render server`, with production's current image
-      substituted by hand, differs from `kubectl -n mxmariner get` of the live objects only in
+- [x] `database/db_setup.sql`, run once against a local PostgreSQL as a non-superuser admin
+      (`CREATEDB`, `CREATEROLE`), over TLS. Afterwards neither role could connect to the other's
+      database.
+- [x] `db_actions.py`: `restore-staging`, the per-environment variables, and a test of the
+      `auth` replacement against that local PostgreSQL with a server on it: the staging admin
+      logs in; a token minted before the restore is refused; an admin row the dump brought is
+      gone, and neither its login nor a token signed with its hash is accepted; a staging
+      password an admin in the dump already has rolls the restore back. `restore-staging` also
+      drops a dump's `OWNER TO` statements, which staging's role cannot run; `backup` writes
+      none, the golden snapshot has them.
+- [x] Acceptance, 2026-12-14: `cargo xtask --env production render server --tag <a new tag>`,
+      piped to `kubectl -n mxmariner diff`, differs from the live objects only in the image,
       `imagePullPolicy` and the `REGATTA_ENVIRONMENT` variable. Staging's render passes
       `kubectl apply --dry-run=client --validate=strict` and names `mxmariner` nowhere but
       inside its host.
@@ -358,8 +415,9 @@ The order matters: the database holds an admin before a pod or an Ingress exists
 its quota, its PriorityClass and its pull secret are already there (step 0).
 
 ```shell
-# Role and database, once, as the managed server's admin.
-psql "postgresql://<admin>@$REGATTA_STAGING_PG_HOST:$REGATTA_STAGING_PG_PORT/defaultdb?sslmode=require" \
+# Role and database, once, as the managed server's admin. REGATTA_STAGING_PG_HOST and _PG_PORT
+# are the managed server's endpoint, not the relay.
+psql "postgresql://akmadmin@$REGATTA_STAGING_PG_HOST:$REGATTA_STAGING_PG_PORT/defaultdb?sslmode=require" \
   -v db=regatta_staging -v role=regatta_staging -v pass="$REGATTA_STAGING_PG_PASS" \
   -v connection_limit=25 -f database/db_setup.sql
 
@@ -388,8 +446,8 @@ in `kubectl -n mxstaging get events`.
 
 ### 5. Move production onto the new flow
 
-- [ ] Export the `REGATTA_PRODUCTION_PG_*` variables; remove `REGATTA_PG_*` from the shell
-      profile.
+- [ ] Export the `REGATTA_PRODUCTION_PG_*` variables (the password, and the managed server's
+      endpoint for `db_actions.py`); remove `REGATTA_PG_*` from the shell profile.
 - [ ] `python3 -I database/db_actions.py backup`.
 - [ ] `cargo xtask --env production promote`: dry run, review, then `--execute`. This is
       production's first immutable tag. `kubectl diff` of what it would apply shows the image,
@@ -399,10 +457,10 @@ in `kubectl -n mxstaging get events`.
 
 ### 6. Documentation
 
-- [ ] `CLAUDE.md`: the Container image and deploy section, the configuration table
+- [x] `CLAUDE.md`: the Container image and deploy section, the configuration table
       (`REGATTA_ENVIRONMENT`), the new route.
-- [ ] `README.MD`: Deploy to Kubernetes, and the local `podman run`, which names `:latest`.
-- [ ] `database/README.md`: staging's database, `restore-staging`, the variables.
+- [x] `README.MD`: Deploy to Kubernetes, and the local `podman run`, which names `:latest`.
+- [x] `database/README.md`: staging's database, `restore-staging`, the variables.
 - [ ] Outside this repository, what lists the tenants of `mxstaging`: the quota's comment in
       njord's `deploy/k8s/staging.yaml` gains Regatta's pod (64Mi requested, 256Mi limit), and
       the parent repository's `docs/runbook/release_web.md` gains Regatta as a sharer of the

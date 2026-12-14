@@ -1,0 +1,37 @@
+{
+  "index": 278,
+  "name": "version",
+  "auth": "none",
+  "compare": "json_with_volatile",
+  "volatile": [
+    "/version",
+    "/gitHash",
+    "/gitBranch",
+    "/dirty",
+    "/buildDate"
+  ],
+  "request": {
+    "method": "GET",
+    "url": "/v1/api/version",
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "vary": "accept-encoding",
+      "content-length": "106",
+      "date": "Mon, 14 Dec 2026 15:45:22 GMT"
+    },
+    "body": {
+      "json": {
+        "version": "1.0.0",
+        "gitHash": "34d3c3e",
+        "gitBranch": "main",
+        "dirty": true,
+        "buildDate": "2026-12-14T15:41:27Z"
+      }
+    }
+  }
+}

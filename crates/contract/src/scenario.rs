@@ -1,7 +1,7 @@
 //! The contract scenario as data: the steps that exercise every `/v1/api` route the cassettes record.
 //!
 //! [`scenario()`] covers every route in [`ROUTES`] with its statuses, the auth modes, the request-parsing failures,
-//! multipart upload, gzip and the fallback. It runs on a fresh load of the golden dump
+//! multipart upload, gzip, the fallback and the build route. It runs on a fresh load of the golden dump
 //! (`crates/scoring/tests/golden/*.sql`), whose ids are referenced below (series 1, race 1 with results, class 1,
 //! bracket 16 in use, person 2, boat 1, RC person 31 of race 1, certificate 04560003NFK), and whose `auth` table is
 //! empty, so the run starts in bootstrap mode. Every record a step creates is read back by later steps and deleted at
@@ -71,6 +71,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "orcCert"),
     ("GET", "orcCerts"),
     ("POST", "orcCert"),
+    ("GET", "version"),
 ];
 
 /// Routes the scenario leaves out on purpose: `GET orcCert` calls data.orc.org live.
@@ -1281,6 +1282,15 @@ pub fn steps(options: &ScenarioOptions) -> Vec<Step> {
     s.push(delete("fallback-wrong-method-public", "/v1/api/allSeries").fallback());
     s.push(get("fallback-image-no-name", "/v1/api/image/").fallback());
     s.push(get("fallback-api-root", "/v1/api").fallback());
+
+    // --- The running build: public, and every value is the build's own, so only the shape is compared ---
+    s.push(get("version", "version").volatile(&[
+        "/version",
+        "/gitHash",
+        "/gitBranch",
+        "/dirty",
+        "/buildDate",
+    ]));
 
     if options.random > 0 {
         s.extend(random_steps(options.random, options.seed));

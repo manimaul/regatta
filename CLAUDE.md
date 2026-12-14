@@ -47,6 +47,7 @@ Configuration (`crates/service/src/config.rs`, environment or the matching `--fl
 |---|---|---|
 | `REGATTA_DB_URL` | `postgres://regatta_admin:mysecretpassword@localhost:5432/regatta` | the compose database |
 | `REGATTA_BIND` | `0.0.0.0:8888` | `LEPTOS_SITE_ADDR` wins when set (cargo-leptos and the image set it) |
+| `REGATTA_ENVIRONMENT` | `production` | `production` or `staging`; anything else stops the server at startup |
 | `REGATTA_FIXED_NOW` | unset | tests only, see below |
 | `RUST_LOG` | `info` | tracing filter |
 
@@ -85,9 +86,10 @@ wasm-pack test --headless --chrome crates/app --features hydrate
 cargo test -p regatta-app --features hydrate --target wasm32-unknown-unknown --no-run   # compile check only
 ```
 
-Test-only fixed clock: `REGATTA_FIXED_NOW=<ISO-8601 instant>` (e.g. `2026-10-14T02:10:11Z`) makes series standings
-and `LoginResponse.expires` use that instant instead of the wall clock, so contract recordings are stable. Unset,
-nothing changes; the server logs a warning when it is set.
+Test-only fixed clock: `REGATTA_FIXED_NOW=<ISO-8601 instant>` (e.g. `2026-10-14T02:10:11Z`) makes series standings,
+`LoginResponse.expires` and the expiry check of a bearer token use that instant instead of the wall clock, so
+contract recordings are stable and keep replaying after the recorded tokens' 30 days. Unset, nothing changes; the
+server logs a warning when it is set.
 
 **Golden regression.** `crates/scoring/tests/golden/` holds a scrubbed production snapshot
 (`regatta-2026-10-13-v5.sql`), the approved race reports and series standings over it (`approved/`), and
@@ -124,21 +126,51 @@ crashes under qemu emulation. cargo-leptos comes from its checksum-verified rele
 memory than the podman VM has. Run a local build with `podman run --pull=never ...`; with `--platform`, podman pulls
 the published image over the local tag.
 
+**Two environments, one cluster.** Staging (`staging-regatta.mxmariner.com`, namespace `mxstaging`, database
+`regatta_staging`) and production (`regatta.mxmariner.com`, namespace `mxmariner`, database `regatta`). Every
+Kubernetes object has the same name in both, so the namespace alone tells them apart;
+`crates/xtask/src/environment.rs` is the one place their differences are written down. **An image is built once,
+runs on staging, and that same image is promoted to production.**
+
 ```shell
-cargo xtask make-img            # build ghcr.io/manimaul/regatta:latest for linux/amd64 (checks the architecture)
-cargo xtask pub-img             # build, then push to ghcr.io (podman login ghcr.io first)
-cargo xtask k8s-apply-secrets   # the database URL secret; first deploy and credential changes
-cargo xtask deploy-server       # pub-img, k8s-apply-server, rollout-restart
-cargo xtask k8s-apply-server --dry-run   # validate the manifest without applying it
+cargo xtask make-img                             # build ghcr.io/manimaul/regatta:<UTC date>-<git hash>, print its name
+cargo xtask --execute deploy-server              # staging only: build, push, apply, wait for the rollout, verify
+cargo xtask --env production promote             # production only, dry run: the image staging runs and what would change
+cargo xtask --env production --execute promote   # release it; `--tag <tag>` releases a named image (a rollback)
+cargo xtask verify                               # the host serves its Deployment's image and is not in bootstrap mode
+cargo xtask render server                        # print the manifest as it would be applied (`render secrets`: masked)
+cargo xtask --execute k8s-apply-secrets          # the database URL secret; first deploy and password changes
+cargo xtask k8s-apply-server                     # a manifest change, with the image the environment already runs
 ```
 
-`k8s-apply-secrets` fills the `{REGATTA_DB_URL}` placeholder in `k8s_deploy/secrets.yaml` (the `regatta-db`
-secret) from the `REGATTA_PG_HOST` / `REGATTA_PG_PORT` / `REGATTA_PG_USER` / `REGATTA_PG_PASS` environment
-variables (all required) and pipes the result to `kubectl` on stdin, so the filled manifest never lands on disk and
-no environment-specific endpoint is committed; `server.yaml` reads the URL from that secret and needs no
-credentials. The server connects to that host (`sslmode=require`) with sqlx's own pool (10 connections per pod). The
-deployment pins `kubernetes.io/arch: amd64`. `k8s_deploy/k8s_init.sh` creates the ghcr.io pull secret. Backups and
-restores (prod and dev) are `database/db_actions.py`, see `database/README.md`.
+- **`--env <staging|production>` is a global flag and defaults to staging.** No environment variable selects an
+  environment. `deploy-server` and `k8s-delete-server` refuse production; `promote` refuses staging.
+- **Dry run is the default**; the global `--execute` makes a task push or apply. A dry run prints the rendered
+  manifest and, for the server manifest, `kubectl diff` against the live objects.
+- **Image tags are immutable**: `<UTC date>-<short git hash>`, plus `-dirty-<UTC timestamp>` for a build with
+  uncommitted changes, which staging may run and `promote` refuses. `latest` is never pushed or deployed, and the
+  Deployment pulls `IfNotPresent`. The hash in the tag is the `gitHash` of `GET /v1/api/version`; a release waits
+  until the public host reports it, and `promote` first checks that staging's host reports the image it releases.
+- **`k8s_deploy/server.yaml` and `secrets.yaml` are templates**, filled by `crates/xtask/src/manifest.rs`
+  (`{REGATTA_NAMESPACE}`, `{REGATTA_HOST}`, `{REGATTA_MAX_REPLICAS}`, `{REGATTA_PRIORITY_CLASS}`, `{REGATTA_IMAGE}`,
+  `{REGATTA_ENVIRONMENT}`, `{REGATTA_DB_URL}`) and piped to `kubectl -n <namespace> apply -f -`, so a filled manifest
+  never lands on disk. Anything that differs between the environments must be a placeholder: every render is
+  checked, and one that names the other environment's namespace, host, relay or PriorityClass, lacks a namespace
+  on an object, or runs an image that names no build is refused. Never add a `kubectl` call without `-n`.
+- **The database URL** is built from the environment: its role and database, through the `njord-db-relay` Service
+  in its own namespace (port 6432, `sslmode=require`); pods do not dial the managed server. Only the password is
+  read, from `REGATTA_STAGING_PG_PASS` or `REGATTA_PRODUCTION_PG_PASS`, with no fallback to an unprefixed name.
+  `REGATTA_KUBE_CONTEXT`, when set, must be the current `kubectl` context.
+- **Staging** runs one pod under the `njord-staging` PriorityClass inside `mxstaging`'s memory quota (both are
+  njord's objects), shows `StagingBanner` on every page and sends `X-Robots-Tag: noindex` (`REGATTA_ENVIRONMENT`).
+  Its data is a copy of production loaded by `python3 -I database/db_actions.py restore-staging`, which replaces
+  the `auth` rows with staging's own admin, so neither site accepts the other's tokens. **Restore before an
+  environment's first deploy**: a server on an empty `auth` table is in bootstrap mode, which `verify` detects.
+
+The server uses sqlx's own pool (10 connections per pod). The deployment pins `kubernetes.io/arch: amd64`.
+`k8s_deploy/k8s_init.sh <staging|production> k8s_ghcr` replaces the ghcr.io pull secret; `mxstaging`'s is shared
+with njord and mxmariner.com. `database/db_setup.sql` creates an environment's role and database once. Backups
+and restores (production, staging and dev) are `database/db_actions.py`, see `database/README.md`.
 
 No dedicated lint task beyond `cargo clippy` and `cargo fmt`.
 
@@ -169,7 +201,7 @@ features) with these crates:
 | `regatta-app` | `crates/app` | the Leptos UI, compiled with `ssr` into the server and with `hydrate` into the frontend |
 | `regatta-frontend` | `crates/frontend` | the wasm hydrate entry point, served from `/pkg` |
 | `regatta-contract` | `crates/contract` | REST contract scenario and cassettes |
-| `regatta-xtask` | `crates/xtask` | `cargo xtask` run, image and deploy tasks |
+| `regatta-xtask` | `crates/xtask` | `cargo xtask` run, image and deploy tasks; the two environments (`environment.rs`), manifest rendering and its isolation checks (`manifest.rs`) |
 
 ### Server (`crates/server`, `crates/service`)
 - **Entry point:** `crates/server/src/main.rs` reads `Config`, connects, runs the startup check, then serves on
@@ -181,6 +213,11 @@ features) with these crates:
   shell for the path so client routes deep-link. `hash-files` puts content hashes in the `/pkg` names (from the
   `hash.txt` beside the binary, read when `LEPTOS_HASH_FILES=true`), so those files are served `immutable`; the
   image and a bare-metal install must ship `hash.txt` next to `regatta`.
+- **Environment:** `REGATTA_ENVIRONMENT` (`regatta_common::Environment`) is `production` unless the deploy says
+  `staging`. Staging adds `X-Robots-Tag: noindex` to every response (`build_router`) and `StagingBanner` to every
+  page; it reaches the browser as `data-environment="staging"` on `<html>` (`site_environment`), absent on
+  production, so both sides of the hydration render the same markup. `GET /v1/api/version` (`BuildVersion`: the
+  build's git hash, branch, dirty flag and date) is what a deploy compares with the image tag.
 - **Render threads** need a large stack: the runtime builds its workers with `RENDER_THREAD_STACK` (32 MiB). The
   Classes screen overflows the 2 MiB default in a debug build.
 - **Database:** `regatta-service`'s `Db` over a `PgPool`, using the non-macro sqlx API (no `.sqlx/` offline data;
@@ -258,7 +295,7 @@ it is not a crate.
 | Styles | Tailwind CSS 4 |
 | Maps | MapLibre GL JS 6.19.0 (CDN) |
 | Drag-and-drop | SortableJS 1.15.2 (CDN) |
-| Deployment | linux/amd64 container on Kubernetes (`k8s_deploy/`) or a bare-metal install (`README.MD`) |
+| Deployment | linux/amd64 container on Kubernetes (`k8s_deploy/`, staging then production) or a bare-metal install (`README.MD`) |
 
 ## ORC Scoring
 

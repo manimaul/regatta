@@ -41,20 +41,44 @@ cd database
 podman-compose up
 ```
 
+`make-img` tags the image with the date and the commit it was built from and prints the name as its last line;
+there is no `latest`.
 ```shell
-cargo xtask make-img
+image=$(cargo xtask make-img | tail -1)     # ghcr.io/manimaul/regatta:<UTC date>-<git hash>
 podman run --pull=never -p 8888:8888 \
   -e REGATTA_DB_URL=postgres://regatta_admin:mysecretpassword@host.containers.internal:5432/regatta \
-  ghcr.io/manimaul/regatta:latest
+  "$image"
 ```
 
 ### Deploy to Kubernetes
+There are two environments in one cluster: **staging** (`staging-regatta.mxmariner.com`, namespace `mxstaging`)
+and **production** (`regatta.mxmariner.com`, namespace `mxmariner`). An image is built once, runs on staging, and
+that same image is promoted to production.
+
+- `--env <staging|production>` chooses the environment. **Staging is the default**; production is reached only by
+  naming it.
+- **Every task is a dry run** that prints what it would do, the rendered manifests included. `--execute` makes it
+  act.
+- `deploy-server` is for staging only and `promote` for production only. `deploy-server` no longer touches
+  production.
+
 ```shell
-export REGATTA_PG_HOST=... REGATTA_PG_PORT=... REGATTA_PG_USER=... REGATTA_PG_PASS=...
 podman login ghcr.io
-cargo xtask k8s-apply-secrets   # first deploy and credential changes
-cargo xtask deploy-server       # build and push the image, apply k8s_deploy/server.yaml, restart and wait
+cargo xtask --execute deploy-server              # staging: build, push, apply, wait for the rollout, verify
+cargo xtask --env production promote             # dry run: the image staging runs, and what would change
+cargo xtask --env production --execute promote   # release that image to production, then verify
+cargo xtask --env production --execute promote --tag <tag>   # roll back to an earlier image
+cargo xtask [--env production] verify            # the host serves its Deployment's image; not in bootstrap mode
 ```
+
+The database URL secret is applied on an environment's first deploy and when its password changes. The password
+comes from the environment's own variable; the role, the database and the host follow from the environment.
+```shell
+export REGATTA_STAGING_PG_PASS=...      # REGATTA_PRODUCTION_PG_PASS for production
+cargo xtask --execute k8s-apply-secrets
+```
+A new environment's database is created once with `database/db_setup.sql` and filled with
+`database/db_actions.py` before its first deploy, see `database/README.md`.
 
 ### Install on bare metal / VM (x86_64 Linux)
 

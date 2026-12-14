@@ -1,5 +1,7 @@
 //! The git and build metadata of this build, captured at compile time by `crates/common/build.rs`.
 
+use serde::{Deserialize, Serialize};
+
 /// Git hash, branch, dirty flag and build date of this build.
 ///
 /// Values are `unknown` (and `dirty` false) when the build ran without git or outside a checkout, unless the
@@ -29,6 +31,39 @@ impl VersionInfo {
     };
 }
 
+/// The body of `GET /v1/api/version`: the build a host is serving.
+///
+/// `cargo xtask` reads it after a deploy to wait until the public host serves the image it released, and before a
+/// promote to check that staging serves the image about to go to production. The footer of every page shows the
+/// same build to a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildVersion {
+    /// The workspace's package version.
+    pub version: String,
+    /// The short git hash of the commit the image was built from, the hash in the image's tag; `unknown` for a
+    /// build made without git.
+    pub git_hash: String,
+    /// The branch that commit was on; `unknown` for a detached head.
+    pub git_branch: String,
+    /// Whether the working tree had uncommitted changes when the image was built.
+    pub dirty: bool,
+    /// When the build ran: UTC, ISO-8601 (`2026-10-26T12:00:00Z`).
+    pub build_date: String,
+}
+
+impl From<VersionInfo> for BuildVersion {
+    fn from(info: VersionInfo) -> BuildVersion {
+        BuildVersion {
+            version: info.version.to_string(),
+            git_hash: info.git_hash.to_string(),
+            git_branch: info.branch.to_string(),
+            dirty: info.dirty,
+            build_date: info.build_date.to_string(),
+        }
+    }
+}
+
 pub const GIT_HASH: &str = VersionInfo::CURRENT.git_hash;
 pub const GIT_BRANCH: &str = VersionInfo::CURRENT.branch;
 pub const DIRTY: bool = VersionInfo::CURRENT.dirty;
@@ -45,5 +80,23 @@ mod tests {
         assert!(!GIT_BRANCH.is_empty());
         assert!(BUILD_DATE == "unknown" || BUILD_DATE.ends_with('Z'));
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn build_version_is_camel_case_in_the_documented_order() {
+        let body = BuildVersion {
+            version: "1.0.0".into(),
+            git_hash: "83cc7b2".into(),
+            git_branch: "main".into(),
+            dirty: false,
+            build_date: "2026-12-10T00:00:00Z".into(),
+        };
+        let json = serde_json::to_string(&body).unwrap();
+        assert_eq!(
+            json,
+            r#"{"version":"1.0.0","gitHash":"83cc7b2","gitBranch":"main","dirty":false,"buildDate":"2026-12-10T00:00:00Z"}"#
+        );
+        assert_eq!(serde_json::from_str::<BuildVersion>(&json).unwrap(), body);
+        assert_eq!(BuildVersion::from(VersionInfo::CURRENT).git_hash, GIT_HASH);
     }
 }

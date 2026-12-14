@@ -35,6 +35,7 @@ pub mod utils;
 pub use app::App;
 use leptos::prelude::*;
 use leptos_meta::MetaTags;
+use regatta_common::Environment;
 use state::theme::Theme;
 
 /// The inline script that applies the saved light/dark choice before first paint.
@@ -112,6 +113,27 @@ pub fn initial_theme() -> Theme {
     theme_from_cookie().unwrap_or_default()
 }
 
+/// The attribute of `<html>` that carries the deployment environment to the browser: `data-environment="staging"`
+/// on a staging server, absent on production.
+pub const ENVIRONMENT_ATTRIBUTE: &str = "data-environment";
+
+/// Returns the deployment environment of the server that rendered the page.
+///
+/// On the server it is the [`Environment`] the router put in context (`REGATTA_ENVIRONMENT`); in the browser it is
+/// read back from [`ENVIRONMENT_ATTRIBUTE`], which [`shell`] wrote. Both sides therefore render the same
+/// [`components::StagingBanner`], which hydration requires. Production when neither is there, as in a component
+/// rendered outside the server.
+pub fn site_environment() -> Environment {
+    #[cfg(feature = "ssr")]
+    {
+        use_context::<Environment>().unwrap_or_default()
+    }
+    #[cfg(not(feature = "ssr"))]
+    {
+        utils::browser::document_environment()
+    }
+}
+
 /// Returns the path of the Tailwind stylesheet, `/pkg/regatta.<hash>.css` when file hashing is on.
 ///
 /// `<HydrationScripts>` names the hashed js and wasm the same way, from the `hash.txt` cargo-leptos writes beside the
@@ -144,14 +166,20 @@ fn css_hash(hash_file: &str) -> Option<&'static str> {
 
 /// Renders the HTML document around the app.
 ///
-/// `data-theme` comes from the `theme` cookie so the server renders the chosen theme without a flash; the CDN tags
+/// `data-theme` comes from the `theme` cookie so the server renders the chosen theme without a flash, and a staging
+/// server adds [`ENVIRONMENT_ATTRIBUTE`], which the browser reads the environment back from; the CDN tags
 /// load MapLibre and SortableJS, which are not bundled. MapLibre's module script comes before the hydration
 /// script, so `window.maplibregl` is set before the app runs.
 pub fn shell(options: LeptosOptions) -> impl IntoView {
     let theme = initial_theme();
+    // absent on production, so its markup is what it was before there was a staging environment
+    let environment = match site_environment() {
+        Environment::Production => None,
+        staging @ Environment::Staging => Some(staging.name()),
+    };
     view! {
         <!DOCTYPE html>
-        <html lang="en" data-theme=theme.attr()>
+        <html lang="en" data-theme=theme.attr() data-environment=environment>
             <head>
                 <meta charset="UTF-8"/>
                 <meta name="author" content="William Kamp - https://github.com/manimaul"/>
