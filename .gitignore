@@ -6,6 +6,9 @@ examples.sh
 *.iws
 *.iml
 *.ipr
+*.pyc
+
+**/.DS_Store
 
 ### VS Code ###
 .vscode/
